@@ -1,13 +1,13 @@
 import { useEffect,useMemo,useState } from "react";
 import type { ReactNode } from "react";
-import { Bot,CloudUpload,Play,Plus,Save,Trash2,X } from "lucide-react";
+import { Bot,CloudUpload,Play,Plus,Save,ScanSearch,Trash2,X } from "lucide-react";
 
 import type { AssertionConfig,ExtractorConfig,HttpDraft,TestDraft,WebSocketAssertion,WebSocketDraft,WebSocketExtractor,WebSocketMessage } from "../types";
 
 type TabId="params"|"requestHeaders"|"body"|"connection"|"sent"|"assertions"|"extractors"|"responseHeaders"|"responseBody"|"received";
 type FieldRow={id:string;path:string;value:string};
 
-export function DraftInspector({draft,busy,onClose,onUpdate,onExecute,onAi,onImport}:{draft:TestDraft;busy:boolean;onClose:()=>void;onUpdate:(draft:TestDraft)=>void;onExecute:()=>void;onAi:()=>void;onImport:()=>void}){
+export function DraftInspector({draft,busy,onClose,onUpdate,onExecute,onAnalyze,onAi,onImport}:{draft:TestDraft;busy:boolean;onClose:()=>void;onUpdate:(draft:TestDraft)=>void;onExecute:()=>void;onAnalyze:()=>void;onAi:()=>void;onImport:()=>void}){
   const[editing,setEditing]=useState(draft),[activeTab,setActiveTab]=useState<TabId>(draft.protocol==="http"?"params":"connection");
   useEffect(()=>{setEditing(draft);setActiveTab(draft.protocol==="http"?"params":"connection")},[draft]);
   const actualTabs:Array<[TabId,string,number]>=editing.protocol==="http"?[
@@ -29,7 +29,7 @@ export function DraftInspector({draft,busy,onClose,onUpdate,onExecute,onAi,onImp
       <nav className="detail-tabs" aria-label="草稿详情页签">{actualTabs.map(([id,label,count])=><button key={id} className={activeTab===id?"active":""} onClick={()=>setActiveTab(id as TabId)}><span>{label}</span>{count>0&&<b>{count}</b>}</button>)}</nav>
       <section className="detail-panel">{renderTab(editing,activeTab,setEditing)}</section>
     </div>
-    <footer><button className="secondary-button" disabled={busy} onClick={()=>onUpdate(editing)}><Save size={15}/>保存</button><button className="secondary-button" disabled={busy} onClick={onExecute}><Play size={15}/>调试</button><button className="ai-button" disabled={busy} onClick={onAi}><Bot size={15}/>AI 生成</button><button className="primary-button" disabled={busy||draft.status==="imported"} onClick={onImport}><CloudUpload size={15}/>{draft.status==="imported"?"已导入":"导入"}</button></footer>
+    <footer><button className="secondary-button" disabled={busy} onClick={()=>onUpdate(editing)}><Save size={15}/>保存</button><button className="secondary-button" disabled={busy} onClick={onExecute}><Play size={15}/>调试</button><button className="ai-button" disabled={busy} onClick={onAnalyze}><ScanSearch size={15}/>AI 分析</button><button className="ai-button" disabled={busy} onClick={onAi}><Bot size={15}/>AI 生成</button><button className="primary-button" disabled={busy||draft.status==="imported"} onClick={onImport}><CloudUpload size={15}/>{draft.status==="imported"?"已导入":"导入"}</button></footer>
   </aside>
 }
 

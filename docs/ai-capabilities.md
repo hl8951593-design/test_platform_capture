@@ -82,6 +82,8 @@ AI 不应默认对以下字段创建固定值断言：
 
 AI 分析同一采集批次中的响应字段与后续请求值，识别依赖关系：
 
+插件同时提供本地确定性依赖识别：按真实录制顺序比较前序响应字段和后续请求头、查询参数、路径及请求体。该能力无需调用 AI，用于即时展示高置信度关系；复杂语义依赖再交给后端 AI 补充。
+
 ```text
 登录响应 data.access_token
 -> 后续请求 Authorization
@@ -119,6 +121,8 @@ AI 分析同一采集批次中的响应字段与后续请求值，识别依赖�
 - 变量生产与消费关系。
 - HTTP/WebSocket 类型。
 - 重复请求和无业务价值请求。
+
+场景录制必须由用户主动开始。普通接口采集只生成分类后的接口草稿；用户进入场景录制页并点击开始后，插件才保留真实调用事件。录制时间线支持修改步骤名称、删除步骤和清空场景，接口依赖只根据当前保留的场景步骤识别。
 
 AI 输出平台场景草稿，包括：
 
@@ -184,4 +188,3 @@ POST /ai/browser-captures/{capture_id}/analyze-relations
 POST /ai/browser-captures/{capture_id}/generate-scenario
 POST /ai/executions/diagnose
 ```
-

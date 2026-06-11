@@ -1,4 +1,4 @@
-import { mergeDrafts,normalizeCapture,shouldCapture,type RawHttpCapture } from "../capture/normalize";
+import { matchesHostFilter,mergeDrafts,normalizeCapture,shouldCapture,type RawHttpCapture } from "../capture/normalize";
 import { normalizeWebSocketCapture,parseWebSocketFrame,upsertWebSocketDraft,type RawWebSocketCapture } from "../capture/websocket";
 import type { BackgroundMessage,CaptureState } from "../types";
 
@@ -9,12 +9,14 @@ const MAX_RESPONSE_BODY_BYTES=1_000_000;
 const requestMap=new Map<string,RawHttpCapture&{startedAt:number}>();
 const websocketMap=new Map<string,RawWebSocketCapture>();
 const websocketTimers=new Map<string,ReturnType<typeof setTimeout>>();
+const intentionalDetachTabIds=new Set<number>();
 let environmentBaseUrl="",platformApiBaseUrl="";
 let stateCache:CaptureState|undefined;
 let stateLoad:Promise<CaptureState>|undefined;
 let mutationQueue:Promise<void>=Promise.resolve();
 let persistenceQueue:Promise<void>=Promise.resolve();
 let persistenceTimer:ReturnType<typeof setTimeout>|undefined;
+let tabSwitchQueue:Promise<void>=Promise.resolve();
 
 async function readState():Promise<CaptureState>{
   if(stateCache)return stateCache;
@@ -49,15 +51,57 @@ function updateState(updater:(state:CaptureState)=>CaptureState,immediate=false)
 async function currentState(){await mutationQueue;return readState()}
 async function activeTab(){const[tab]=await chrome.tabs.query({active:true,currentWindow:true});if(!tab?.id)throw new Error("无法获取当前标签页");return tab}
 
+async function enableNetwork(tabId:number){
+  await chrome.debugger.sendCommand({tabId},"Network.enable",{maxResourceBufferSize:1_000_000,maxTotalBufferSize:5_000_000});
+  await chrome.debugger.sendCommand({tabId},"Network.setCacheDisabled",{cacheDisabled:true});
+}
+
+async function attachTab(tab:chrome.tabs.Tab){
+  if(!tab.id)throw new Error("无法获取当前标签页");
+  await chrome.debugger.attach({tabId:tab.id},"1.3");
+  try{await enableNetwork(tab.id)}catch(error){await chrome.debugger.detach({tabId:tab.id}).catch(()=>undefined);throw error}
+}
+
+async function clearInFlightCaptures(){
+  for(const requestId of [...websocketMap.keys()])await persistWebSocket(requestId);
+  requestMap.clear();
+  websocketMap.clear();
+  for(const timer of websocketTimers.values())clearTimeout(timer);
+  websocketTimers.clear();
+}
+
+async function switchCaptureTab(tabId:number){
+  const state=await currentState();
+  if(!state.active||state.tabId===tabId)return;
+  const tab=await chrome.tabs.get(tabId);
+  await clearInFlightCaptures();
+  if(state.tabId){
+    intentionalDetachTabIds.add(state.tabId);
+    try{await chrome.debugger.detach({tabId:state.tabId})}catch{/* The previous tab may already be closed or detached. */}
+    finally{intentionalDetachTabIds.delete(state.tabId)}
+  }
+  try{
+    await attachTab(tab);
+    await updateState(current=>({...current,tabId:tab.id,tabTitle:tab.title,error:undefined}),true);
+  }catch(error){
+    const message=error instanceof Error?error.message:String(error);
+    await updateState(current=>({...current,tabId:undefined,tabTitle:tab.title,error:`当前标签页无法采集：${message}`}),true);
+  }
+}
+
+function queueTabSwitch(tabId:number){
+  tabSwitchQueue=tabSwitchQueue.then(()=>switchCaptureTab(tabId),()=>switchCaptureTab(tabId));
+  return tabSwitchQueue
+}
+
 async function startCapture(message:Extract<BackgroundMessage,{type:"capture:start"}>){
   const current=await currentState();
   if(current.active)return current;
   const tab=await activeTab();
   environmentBaseUrl=message.environmentBaseUrl??"";
   platformApiBaseUrl=message.platformApiBaseUrl??"";
-  await chrome.debugger.attach({tabId:tab.id!},"1.3");
-  const active=await updateState(state=>({active:true,tabId:tab.id,tabTitle:tab.title,startedAt:new Date().toISOString(),captureId:message.captureId,drafts:state.drafts}),true);
-  try{await chrome.debugger.sendCommand({tabId:tab.id!},"Network.enable",{maxResourceBufferSize:1_000_000,maxTotalBufferSize:5_000_000});return active}catch(error){await chrome.debugger.detach({tabId:tab.id!}).catch(()=>undefined);await updateState(state=>({...state,active:false,tabId:undefined}),true);throw error}
+  await attachTab(tab);
+  return updateState(state=>({active:true,tabId:tab.id,tabTitle:tab.title,startedAt:new Date().toISOString(),captureId:message.captureId,environmentBaseUrl,platformApiBaseUrl,hostFilters:message.hostFilters??[],drafts:state.drafts,error:undefined}),true);
 }
 
 async function persistWebSocket(requestId:string,closed=false){
@@ -67,7 +111,12 @@ async function persistWebSocket(requestId:string,closed=false){
   if(!item)return;
   item.durationMs=Math.round(performance.now()-item.startedAt);
   const draft=normalizeWebSocketCapture(item,environmentBaseUrl);
-  await updateState(current=>({...current,drafts:upsertWebSocketDraft(current.drafts,draft)}),closed);
+  await updateState(current=>{
+    const existing=current.drafts.find(entry=>entry.protocol==="websocket"&&entry.fingerprint===draft.fingerprint);
+    const draftId=existing?.id??draft.id;
+    const scenarioEvents=!current.scenarioRecordingActive||current.scenarioEvents?.some(event=>event.id===item.id)?current.scenarioEvents:[...(current.scenarioEvents??[]),{id:item.id,draftId,occurredAt:item.capturedAt,tabId:current.tabId,tabTitle:current.tabTitle}];
+    return{...current,drafts:upsertWebSocketDraft(current.drafts,draft),scenarioEvents}
+  },closed);
   if(closed)websocketMap.delete(requestId);
 }
 
@@ -77,25 +126,41 @@ function scheduleWebSocketPersist(requestId:string){
 }
 
 async function stopCapture(){
-  for(const requestId of [...websocketMap.keys()])await persistWebSocket(requestId);
+  await tabSwitchQueue;
+  await clearInFlightCaptures();
   const state=await currentState();
-  if(state.tabId)await chrome.debugger.detach({tabId:state.tabId}).catch(()=>undefined);
-  requestMap.clear();
-  websocketMap.clear();
-  for(const timer of websocketTimers.values())clearTimeout(timer);
-  websocketTimers.clear();
-  return updateState(current=>({...current,active:false,tabId:undefined}),true)
+  if(state.tabId){
+    intentionalDetachTabIds.add(state.tabId);
+    try{await chrome.debugger.detach({tabId:state.tabId})}catch{/* The tab may already be closed or detached. */}
+    finally{intentionalDetachTabIds.delete(state.tabId)}
+  }
+  return updateState(current=>({...current,active:false,tabId:undefined,tabTitle:undefined,environmentBaseUrl:undefined,platformApiBaseUrl:undefined,scenarioRecordingActive:false,error:undefined}),true)
 }
 
 chrome.runtime.onInstalled.addListener(()=>{chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>undefined)});
-chrome.debugger.onDetach.addListener(async source=>{const state=await currentState();if(state.tabId===source.tabId)await updateState(current=>({...current,active:false,tabId:undefined}),true)});
+chrome.tabs.onActivated.addListener(({tabId})=>{void queueTabSwitch(tabId)});
+chrome.tabs.onUpdated.addListener((tabId,changeInfo,tab)=>{
+  if(changeInfo.status!=="loading"&&changeInfo.status!=="complete"&&!changeInfo.title)return;
+  void currentState().then(state=>{
+    if(!state.active||!tab.active)return;
+    if(state.tabId!==tabId)return queueTabSwitch(tabId);
+    if(changeInfo.title)void updateState(current=>({...current,tabTitle:tab.title}),true);
+  })
+});
+chrome.debugger.onDetach.addListener(async source=>{
+  if(!source.tabId||intentionalDetachTabIds.has(source.tabId))return;
+  const state=await currentState();
+  if(state.active&&state.tabId===source.tabId)await updateState(current=>({...current,tabId:undefined,error:"当前标签页的调试连接已断开，切换或刷新页面后将自动重试。"}),true)
+});
 chrome.debugger.onEvent.addListener(async(source,method,params)=>{
   const state=await readState();
   if(!state.active||source.tabId!==state.tabId)return;
+  environmentBaseUrl=state.environmentBaseUrl??environmentBaseUrl;
+  platformApiBaseUrl=state.platformApiBaseUrl??platformApiBaseUrl;
   const payload=params as Record<string,any>;
   if(method==="Network.requestWillBeSent"){
     const request=payload.request as Record<string,any>;
-    if(!shouldCapture(request.url,request.method,payload.type,platformApiBaseUrl))return;
+    if(!shouldCapture(request.url,request.method,payload.type,platformApiBaseUrl,state.hostFilters))return;
     requestMap.set(payload.requestId,{id:crypto.randomUUID(),method:request.method,url:request.url,requestHeaders:request.headers??{},postData:request.postData,capturedAt:new Date().toISOString(),startedAt:performance.now()});
     return
   }
@@ -113,11 +178,15 @@ chrome.debugger.onEvent.addListener(async(source,method,params)=>{
     }
     requestMap.delete(payload.requestId);
     const draft=normalizeCapture(item,environmentBaseUrl);
-    await updateState(current=>({...current,drafts:mergeDrafts(current.drafts,draft)}));
+    await updateState(current=>{
+      const existing=current.drafts.find(entry=>entry.protocol==="http"&&entry.fingerprint===draft.fingerprint);
+      const scenarioEvents=current.scenarioRecordingActive?[...(current.scenarioEvents??[]),{id:draft.id,draftId:existing?.id??draft.id,occurredAt:draft.capturedAt,tabId:current.tabId,tabTitle:current.tabTitle}]:current.scenarioEvents;
+      return{...current,drafts:mergeDrafts(current.drafts,draft),scenarioEvents}
+    });
     return
   }
   if(method==="Network.loadingFailed"){requestMap.delete(payload.requestId);return}
-  if(method==="Network.webSocketCreated"&&(!platformApiBaseUrl||!payload.url.startsWith(platformApiBaseUrl))){
+  if(method==="Network.webSocketCreated"&&matchesHostFilter(payload.url,state.hostFilters)&&(!platformApiBaseUrl||!payload.url.startsWith(platformApiBaseUrl))){
     websocketMap.set(payload.requestId,{id:crypto.randomUUID(),requestId:payload.requestId,url:payload.url,requestHeaders:{},sentMessages:[],receivedMessages:[],capturedAt:new Date().toISOString(),startedAt:performance.now()});
     return
   }
@@ -133,10 +202,16 @@ chrome.runtime.onMessage.addListener((message:BackgroundMessage,_sender,sendResp
     if(message.type==="capture:get")return currentState();
     if(message.type==="capture:start")return startCapture(message);
     if(message.type==="capture:stop")return stopCapture();
-    if(message.type==="capture:clear")return updateState(state=>({...state,drafts:[]}),true);
+    if(message.type==="capture:clear")return updateState(state=>({...state,drafts:[],scenarioRecordingActive:false,scenarioName:undefined,scenarioStartedAt:undefined,scenarioEvents:[]}),true);
     if(message.type==="capture:update")return updateState(state=>({...state,drafts:state.drafts.map(item=>item.id===message.draft.id?message.draft:item)}),true);
     if(message.type==="capture:replace")return updateState(state=>({...state,drafts:message.drafts}),true);
     if(message.type==="capture:remove")return updateState(state=>({...state,drafts:state.drafts.filter(item=>item.id!==message.id)}),true);
+    if(message.type==="scenario:start"){const state=await currentState();if(!state.active)throw new Error("请先开始接口采集");return updateState(current=>({...current,scenarioRecordingActive:true,scenarioName:message.name?.trim()||current.scenarioName||`场景录制 ${new Date().toLocaleString("zh-CN")}`,scenarioStartedAt:current.scenarioStartedAt??new Date().toISOString(),scenarioEvents:current.scenarioEvents??[]}),true)}
+    if(message.type==="scenario:stop")return updateState(state=>({...state,scenarioRecordingActive:false}),true);
+    if(message.type==="scenario:rename")return updateState(state=>({...state,scenarioName:message.name.trim()||state.scenarioName}),true);
+    if(message.type==="scenario:update-event")return updateState(state=>({...state,scenarioEvents:(state.scenarioEvents??[]).map(item=>item.id===message.event.id?message.event:item)}),true);
+    if(message.type==="scenario:remove-event")return updateState(state=>({...state,scenarioEvents:(state.scenarioEvents??[]).filter(item=>item.id!==message.id)}),true);
+    if(message.type==="scenario:clear")return updateState(state=>({...state,scenarioRecordingActive:false,scenarioName:undefined,scenarioStartedAt:undefined,scenarioEvents:[]}),true);
     return currentState()
   };
   run().then(data=>sendResponse({ok:true,data})).catch((error:Error)=>sendResponse({ok:false,error:error.message}));
