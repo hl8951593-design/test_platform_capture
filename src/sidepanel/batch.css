@@ -21,6 +21,8 @@
   gap:4px;
   border-bottom:1px solid #eef2f7;
   background:#fff;
+  content-visibility:auto;
+  contain-intrinsic-size:78px;
   transition:background .16s ease,box-shadow .16s ease;
 }
 .draft-row:last-child{border-bottom:0}

@@ -1,4 +1,4 @@
-import { useEffect,useState } from "react";
+import { useEffect,useMemo,useState } from "react";
 import type { ReactNode } from "react";
 import { Bot,CloudUpload,Play,Plus,Save,Trash2,X } from "lucide-react";
 
@@ -66,12 +66,12 @@ function HttpBodyEditor({draft,onChange}:{draft:HttpDraft;onChange:(draft:TestDr
 }
 
 function StructuredValueEditor({value,onChange}:{value:unknown;onChange:(value:unknown)=>void}){
-  const rows=flattenValue(value);const update=(index:number,patch:Partial<FieldRow>)=>{const next=rows.map((row,rowIndex)=>rowIndex===index?{...row,...patch}:row);onChange(inflateRows(next))};
+  const rows=useMemo(()=>flattenValue(value),[value]);const update=(index:number,patch:Partial<FieldRow>)=>{const next=rows.map((row,rowIndex)=>rowIndex===index?{...row,...patch}:row);onChange(inflateRows(next))};
   return <div>{rows.length===0?<EmptyRows text="暂无结构化字段"/>:<div className="field-table"><div className="field-table-head"><span>字段路径</span><span>值</span><span/></div>{rows.map((row,index)=><div className="field-table-row" key={row.id}><input value={row.path} placeholder="例如 data.id" onChange={event=>update(index,{path:event.target.value})}/><input value={row.value} placeholder="字段值" onChange={event=>update(index,{value:event.target.value})}/><button title="删除" onClick={()=>onChange(inflateRows(rows.filter((_,rowIndex)=>rowIndex!==index)))}><Trash2 size={14}/></button></div>)}</div>}<button className="secondary-button add-field" onClick={()=>onChange(inflateRows([...rows,{id:crypto.randomUUID(),path:"new_field",value:""}]))}><Plus size={14}/>添加字段</button></div>
 }
 
 function StructuredViewer({title,value}:{title:string;value:unknown}){
-  const rows=flattenValue(value);
+  const rows=useMemo(()=>flattenValue(value),[value]);
   if(typeof value==="string")return <div><PanelHead title={title} hint="文本内容"/><div className="text-viewer">{value||"暂无内容"}</div></div>;
   return <div><PanelHead title={title} hint="按字段路径展开，便于定位响应数据"/>{rows.length===0?<EmptyRows text={`暂无${title}`}/>:<div className="field-table readonly"><div className="field-table-head"><span>字段路径</span><span>值</span></div>{rows.map(row=><div className="field-table-row" key={row.id}><code>{row.path}</code><span>{row.value}</span></div>)}</div>}</div>
 }
