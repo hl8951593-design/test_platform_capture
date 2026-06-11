@@ -76,3 +76,4 @@ npm run dev
 
 - 前端平台：`../test_platform_front`
 - 后端平台：`../test_platform_backend`
+# test_platform_capture
