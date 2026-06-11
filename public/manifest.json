@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"TestAuto AI Capture","description":"采集真实接口并生成 TestAuto 自动化测试用例草稿。","version":"0.1.0","permissions":["debugger","storage","tabs","activeTab","sidePanel"],"host_permissions":["<all_urls>"],"background":{"service_worker":"background.js","type":"module"},"action":{"default_title":"打开 TestAuto AI Capture"},"side_panel":{"default_path":"sidepanel.html"}}
